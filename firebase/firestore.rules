@@ -1,0 +1,100 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Duální ověření administrátora (bezpečná kontrola existence klíčů v mapách,
+    // jinak Firestore Rules při chybějícím claimu `admin` vyhodí chybu vyhodnocení!):
+    // 1) Custom Claim `admin == true` NEBO
+    // 2) záznam v chráněné kolekci `admins/{uid}` bez `active == false`.
+    function isAdmin() {
+      return isSignedIn() && (
+        ('admin' in request.auth.token && request.auth.token.admin == true) ||
+        (
+          exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
+          (
+            !('active' in get(/databases/$(database)/documents/admins/$(request.auth.uid)).data) ||
+            get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.active != false
+          )
+        )
+      );
+    }
+
+    // -------------------------------------------------------------------------
+    // Administrátoři (čtení vlastního záznamu pro ověření role, zápis jen admin)
+    // -------------------------------------------------------------------------
+    match /admins/{uid} {
+      allow get: if isSignedIn() && (request.auth.uid == uid || isAdmin());
+      allow list, write: if isAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // Edukační obsah / Právní vysvětlivky
+    // Veřejné čtení pouze publikovaných položek; správa výhradně pro admina.
+    // -------------------------------------------------------------------------
+    match /law_explanations/{explanationId} {
+      allow read: if isAdmin() || ('isPublished' in resource.data && resource.data.isPublished == true);
+      allow write: if isAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // Konfigurace aplikace (`tax_parameters`, `sync_manifest`)
+    // Veřejné čtení pro offline sync klienta; zápis pouze admin.
+    // -------------------------------------------------------------------------
+    match /app_config/{docId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // Archiv předchozích verzí daňových sazeb
+    match /tax_parameters_history/{versionId} {
+      allow read, write: if isAdmin();
+    }
+
+    // -------------------------------------------------------------------------
+    // Hlášení a zpětná vazba (`feedback_tickets`)
+    // Klient využívá tiché anonymní přihlášení (`signInAnonymously()`),
+    // takže uživatel nemusí vyplňovat e-mail ani se registrovat.
+    // -------------------------------------------------------------------------
+    match /feedback_tickets/{ticketId} {
+      allow read: if isAdmin() || (
+        isSignedIn() && resource.data.userId == request.auth.uid
+      );
+
+      allow create: if isAdmin() || (
+        isSignedIn() &&
+        request.resource.data.userId == request.auth.uid &&
+        request.resource.data.status == 'submitted' &&
+        (!('adminNote' in request.resource.data) || request.resource.data.adminNote == null)
+      );
+
+      allow update, delete: if isAdmin();
+
+      match /messages/{messageId} {
+        allow read: if isAdmin() || (
+          isSignedIn() &&
+          get(/databases/$(database)/documents/feedback_tickets/$(ticketId)).data.userId == request.auth.uid
+        );
+
+        allow create: if isAdmin() || (
+          isSignedIn() &&
+          get(/databases/$(database)/documents/feedback_tickets/$(ticketId)).data.userId == request.auth.uid &&
+          request.resource.data.sender == 'user'
+        );
+
+        allow update, delete: if isAdmin();
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Kampaně hromadných notifikací (pouze pro administrátora)
+    // -------------------------------------------------------------------------
+    match /notification_campaigns/{campaignId} {
+      allow read, write: if isAdmin();
+    }
+  }
+}
